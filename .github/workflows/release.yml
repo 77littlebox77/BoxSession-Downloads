@@ -51,6 +51,8 @@ jobs:
       - name: Compile and run domain and update tests
         working-directory: app
         run: |
+          npx playwright install chromium
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm run build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           npm test
@@ -72,7 +74,16 @@ jobs:
         working-directory: app
         shell: pwsh
         run: |
-          $payload = Join-Path $PWD '.release-stage/BoxSession'
+          $payload = Join-Path $env:RUNNER_TEMP 'BoxInstalled'
+          $dataDirectory = Join-Path $env:LOCALAPPDATA 'BoxSession/Data'
+          New-Item -ItemType Directory -Force -Path $dataDirectory | Out-Null
+          $sentinel = Join-Path $dataDirectory 'upgrade-preservation-test.txt'
+          Set-Content -LiteralPath $sentinel -Value 'fictional upgrade test'
+          for ($install=0; $install -lt 2; $install++) {
+            $setup = Start-Process -FilePath (Join-Path $PWD 'release/BoxSession-Setup.exe') -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',"/DIR=$payload") -PassThru -Wait -WindowStyle Hidden
+            if ($setup.ExitCode -ne 0) { throw 'Installer did not complete successfully' }
+            if ((Get-Content -LiteralPath $sentinel).Trim() -ne 'fictional upgrade test') { throw 'Installation did not preserve local data' }
+          }
           $env:BOX_PORT = '1429'
           $env:BOX_TEST_DATA_DIR = Join-Path $env:RUNNER_TEMP 'box-release-smoke'
           $process = Start-Process -FilePath (Join-Path $payload 'runtime/node.exe') -ArgumentList 'apps/desktop/server/start.js' -WorkingDirectory $payload -PassThru -WindowStyle Hidden
