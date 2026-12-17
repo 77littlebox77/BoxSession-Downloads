@@ -1,0 +1,97 @@
+name: Build and publish Box Session
+
+on:
+  push:
+    branches: [main]
+    paths: [source.json]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stable-box-session
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    steps:
+      - name: Read the requested source commit
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          persist-credentials: false
+          path: distribution
+      - name: Validate source reference
+        id: source
+        shell: pwsh
+        run: |
+          $source = Get-Content distribution/source.json -Raw | ConvertFrom-Json
+          if ($source.repository -ne '77littlebox77/BoxSession' -or $source.sha -notmatch '^[a-f0-9]{40}$') { throw 'Invalid source reference' }
+          "sha=$($source.sha)" >> $env:GITHUB_OUTPUT
+      - name: Check out private application source
+        uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10 # v6.0.3
+        with:
+          repository: 77littlebox77/BoxSession
+          ref: ${{ steps.source.outputs.sha }}
+          ssh-key: ${{ secrets.SOURCE_READ_KEY }}
+          persist-credentials: false
+          path: app
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: 24.24.0
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Install locked dependencies
+        working-directory: app
+        run: npm ci
+      - name: Compile and run domain and update tests
+        working-directory: app
+        run: |
+          npm run build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:ui -- --grep 'updates:'
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Build Windows installer and portable download
+        working-directory: app
+        env:
+          BOX_SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        shell: pwsh
+        run: |
+          $package = Get-Content package.json -Raw | ConvertFrom-Json
+          $parts = $package.version.Split('.')
+          $version = "$($parts[0]).$($parts[1]).$([int]$parts[2] + [int]$env:GITHUB_RUN_NUMBER)"
+          "BOX_RELEASE_VERSION=$version" >> $env:GITHUB_ENV
+          ./scripts/package-windows.ps1 -Version $version
+      - name: Smoke test the distributed application with its bundled runtime
+        working-directory: app
+        shell: pwsh
+        run: |
+          $payload = Join-Path $PWD '.release-stage/BoxSession'
+          $env:BOX_PORT = '1429'
+          $env:BOX_TEST_DATA_DIR = Join-Path $env:RUNNER_TEMP 'box-release-smoke'
+          $process = Start-Process -FilePath (Join-Path $payload 'runtime/node.exe') -ArgumentList 'apps/desktop/server/start.js' -WorkingDirectory $payload -PassThru -WindowStyle Hidden
+          try {
+            $ready = $false
+            for ($i=0; $i -lt 30; $i++) {
+              try { $state = Invoke-RestMethod 'http://127.0.0.1:1429/api/box/state'; $ready=$true; break } catch { Start-Sleep -Milliseconds 300 }
+            }
+            if (-not $ready -or $process.HasExited) { throw 'Packaged server did not start' }
+            if ($null -ne $state.account) { throw 'Packaged app must not contain account data' }
+            $updates = Invoke-RestMethod 'http://127.0.0.1:1429/api/box/updates'
+            if ($updates.currentVersion -ne $env:BOX_RELEASE_VERSION) { throw 'Packaged version is incorrect' }
+          } finally {
+            Stop-Process -Id $process.Id -ErrorAction SilentlyContinue
+            Remove-Item Env:BOX_PORT,Env:BOX_TEST_DATA_DIR -ErrorAction SilentlyContinue
+          }
+      - name: Publish complete release assets
+        working-directory: app
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BOX_SOURCE_SHA: ${{ steps.source.outputs.sha }}
+        run: node scripts/publish-release.mjs
